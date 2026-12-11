@@ -40,6 +40,7 @@ from darnit.sieve.models import CheckResult
 
 logger = get_logger("cli")
 
+
 def _split_control_ids(value: str) -> set[str]:
     """Split a comma-separated ``--include``/``--exclude`` value into control IDs.
 
@@ -197,10 +198,7 @@ def format_results_text(
         for r in passes:
             lines.append(format_result_text(r))
         if not show_all and len(by_status["PASS"]) > 10:
-            lines.append(
-                f"  ... and {len(by_status['PASS']) - 10} more "
-                "(use --show-all to list every check)"
-            )
+            lines.append(f"  ... and {len(by_status['PASS']) - 10} more (use --show-all to list every check)")
 
     # With --show-all, list every remaining status (e.g. N/A) so the output
     # documents every check for conformance evidence.
@@ -215,9 +213,7 @@ def format_results_text(
     return "\n".join(lines)
 
 
-def format_results_json(
-    results: list[CheckResult], framework_name: str, metadata: dict | None = None
-) -> str:
+def format_results_json(results: list[CheckResult], framework_name: str, metadata: dict | None = None) -> str:
     """Format results as JSON."""
     output = {
         "framework": framework_name,
@@ -240,10 +236,7 @@ def format_audit_metadata_text(metadata: dict) -> str:
     """Format the operator configuration and ignored repository settings for text output."""
     operator = metadata["operator_config"]
     digest = f" (sha256 {operator['digest']})" if operator.get("digest") else ""
-    lines = [
-        f"Operator configuration: {operator['source']}{digest}, "
-        f"permission check: {operator['permission_check']}"
-    ]
+    lines = [f"Operator configuration: {operator['source']}{digest}, permission check: {operator['permission_check']}"]
     trust = metadata.get("trust")
     if trust:
         from darnit.trust.decision import format_trust
@@ -372,8 +365,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     # Warn about limited functionality in terminal mode
     logger.warning(
-        "Running in terminal mode (no LLM consultation). "
-        "For full capabilities, use 'darnit serve' with an MCP client."
+        "Running in terminal mode (no LLM consultation). For full capabilities, use 'darnit serve' with an MCP client."
     )
 
     repo_path = _resolve_repo_path(args.repo_path)
@@ -730,7 +722,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         f"Select the framework per run with --framework {framework}.",
     ]
     if (repo_path / ".baseline.toml").exists():
-        lines.extend(["", "This repository has a .baseline.toml, which darnit no longer reads; run `darnit config migrate` to move it."])
+        lines.extend(
+            [
+                "",
+                "This repository has a .baseline.toml, which darnit no longer reads; run `darnit config migrate` to move it.",
+            ]
+        )
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
@@ -768,6 +765,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
     return 0
 
+
 def cmd_profiles(args: argparse.Namespace) -> int:
     """List available audit profiles defined by loaded implementations."""
     from darnit.core.discovery import discover_implementations
@@ -789,7 +787,10 @@ def cmd_profiles(args: argparse.Namespace) -> int:
         # does, so the two commands agree on what exists.
         try:
             profiles = _framework_profiles(load_effective_config_by_name(name)).get(name)
-        except (ValueError, OSError) as exc:  # unknown name, invalid TOML or unreadable file: skip, do not hide the others
+        except (
+            ValueError,
+            OSError,
+        ) as exc:  # unknown name, invalid TOML or unreadable file: skip, do not hide the others
             logger.debug(f"Could not load {name}: {exc}")
             continue
         if not profiles:
@@ -805,13 +806,12 @@ def cmd_profiles(args: argparse.Namespace) -> int:
 
     return 0
 
+
 def _find_skills_dir() -> Path | None:
     """Find the skills directory from the darnit package."""
     skills_dir = Path(__file__).parent / "skills"
     if skills_dir.is_dir():
-        has_skills = any(
-            (d / "SKILL.md").exists() for d in skills_dir.iterdir() if d.is_dir()
-        )
+        has_skills = any((d / "SKILL.md").exists() for d in skills_dir.iterdir() if d.is_dir())
         if has_skills:
             return skills_dir
     return None
@@ -1006,36 +1006,211 @@ def _loads_jsonc(text: str) -> Any:
     return json.loads(normalized)
 
 
-_JSONC_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
-_JSONC_TRAILING_COMMA_RE = re.compile(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])')
+def _jsonc_skip_trivia(text: str, pos: int) -> int:
+    """Skip whitespace and JSONC comments."""
+    while pos < len(text):
+        if text[pos].isspace():
+            pos += 1
+        elif text.startswith("//", pos):
+            end = text.find("\n", pos)
+            pos = len(text) if end == -1 else end + 1
+        elif text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            if end == -1:
+                raise ValueError("Unterminated JSONC block comment")
+            pos = end + 2
+        else:
+            break
+    return pos
 
 
-def _loads_jsonc(text: str) -> Any:
-    without_comments = _JSONC_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
-    normalized = _JSONC_TRAILING_COMMA_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", without_comments)
-    return json.loads(normalized)
+def _jsonc_string_end(text: str, pos: int) -> int:
+    """Return the position immediately after a JSON string."""
+    pos += 1
+    while pos < len(text):
+        if text[pos] == "\\":
+            pos += 2
+        elif text[pos] == '"':
+            return pos + 1
+        else:
+            pos += 1
+    raise ValueError("Unterminated JSON string")
+
+
+def _jsonc_value_end(text: str, start: int) -> int:
+    """Find the end of a JSON value, ignoring nested strings and comments."""
+    if start >= len(text):
+        raise ValueError("Missing JSONC value")
+
+    if text[start] == '"':
+        return _jsonc_string_end(text, start)
+
+    if text[start] in "{[":
+        stack = ["}" if text[start] == "{" else "]"]
+        pos = start + 1
+
+        while pos < len(text):
+            if text[pos].isspace():
+                pos += 1
+            elif text.startswith("//", pos) or text.startswith("/*", pos):
+                pos = _jsonc_skip_trivia(text, pos)
+            elif text[pos] == '"':
+                pos = _jsonc_string_end(text, pos)
+            elif text[pos] in "{[":
+                stack.append("}" if text[pos] == "{" else "]")
+                pos += 1
+            elif text[pos] in "}]":
+                if not stack or text[pos] != stack[-1]:
+                    raise ValueError("Mismatched JSONC brackets")
+                stack.pop()
+                pos += 1
+                if not stack:
+                    return pos
+            else:
+                pos += 1
+
+        raise ValueError("Unterminated JSONC object or array")
+
+    pos = start
+    while pos < len(text) and text[pos] not in ",}]":
+        if text[pos].isspace():
+            break
+        if text.startswith("//", pos) or text.startswith("/*", pos):
+            break
+        pos += 1
+    return pos
+
+
+def _jsonc_find_object_member(text: str, object_start: int, wanted_key: str) -> tuple[int, int, int] | None:
+    """Find an object's member and return its key and value positions."""
+    if object_start >= len(text) or text[object_start] != "{":
+        raise ValueError("Expected a JSONC object")
+
+    pos = object_start + 1
+
+    while True:
+        pos = _jsonc_skip_trivia(text, pos)
+
+        if pos >= len(text) or text[pos] == "}":
+            return None
+
+        if text[pos] != '"':
+            raise ValueError("Expected a quoted JSONC object key")
+
+        key_start = pos
+        key_end = _jsonc_string_end(text, pos)
+        key = json.loads(text[key_start:key_end])
+
+        pos = _jsonc_skip_trivia(text, key_end)
+        if pos >= len(text) or text[pos] != ":":
+            raise ValueError("Expected ':' after JSONC object key")
+
+        value_start = _jsonc_skip_trivia(text, pos + 1)
+        value_end = _jsonc_value_end(text, value_start)
+
+        if key == wanted_key:
+            return key_start, value_start, value_end
+
+        pos = _jsonc_skip_trivia(text, value_end)
+
+        if pos < len(text) and text[pos] == ",":
+            pos += 1
+        elif pos < len(text) and text[pos] == "}":
+            return None
+        else:
+            raise ValueError("Expected ',' or '}' in JSONC object")
+
+
+def _jsonc_set_object_member(text: str, object_start: int, key: str, value: Any) -> str:
+    """Set one object member without rewriting unrelated JSONC text."""
+    value_text = json.dumps(value, indent=2)
+    existing = _jsonc_find_object_member(text, object_start, key)
+
+    if existing is not None:
+        _, value_start, value_end = existing
+        return text[:value_start] + value_text + text[value_end:]
+
+    object_end = _jsonc_value_end(text, object_start)
+    closing_brace = object_end - 1
+
+    pos = _jsonc_skip_trivia(text, object_start + 1)
+    last_value_end = None
+    comma_pos = None
+
+    while pos < closing_brace and text[pos] != "}":
+        if text[pos] != '"':
+            raise ValueError("Expected a JSONC object key")
+
+        key_end = _jsonc_string_end(text, pos)
+        colon = _jsonc_skip_trivia(text, key_end)
+
+        if colon >= closing_brace or text[colon] != ":":
+            raise ValueError("Expected ':' after JSONC object key")
+
+        value_start = _jsonc_skip_trivia(text, colon + 1)
+        last_value_end = _jsonc_value_end(text, value_start)
+        pos = _jsonc_skip_trivia(text, last_value_end)
+
+        if pos < closing_brace and text[pos] == ",":
+            comma_pos = pos
+            pos = _jsonc_skip_trivia(text, pos + 1)
+        else:
+            comma_pos = None
+            break
+
+    line_start = text.rfind("\n", 0, object_start) + 1
+    parent_indent = text[line_start:object_start]
+    child_indent = parent_indent + "  "
+
+    if last_value_end is not None:
+        first_key = _jsonc_skip_trivia(text, object_start + 1)
+        key_line_start = text.rfind("\n", 0, first_key) + 1
+        existing_indent = text[key_line_start:first_key]
+
+        if not existing_indent.strip():
+            child_indent = existing_indent
+
+        value_text = value_text.replace("\n", "\n" + child_indent)
+        insertion = "\n" + child_indent + json.dumps(key) + ": " + value_text
+
+        if comma_pos is not None:
+            insert_at = _jsonc_skip_trivia(text, comma_pos + 1)
+            insertion = insertion.lstrip("\n")
+            return text[:insert_at] + insertion + text[insert_at:]
+
+        return text[:last_value_end] + "," + insertion + text[last_value_end:]
+
+    value_text = value_text.replace("\n", "\n" + child_indent)
+    insertion = "\n" + child_indent + json.dumps(key) + ": " + value_text + "\n" + parent_indent
+
+    return text[:closing_brace] + insertion + text[closing_brace:]
 
 
 def _install_opencode_mcp_config(settings_path: Path, darnit_entry: dict[str, Any], force: bool) -> bool:
     import shutil
 
     config: dict[str, Any] = {}
+    raw = "{}"
+
     if settings_path.exists():
         raw = settings_path.read_text(encoding="utf-8")
         try:
             loaded = _loads_jsonc(raw) if settings_path.suffix == ".jsonc" else json.loads(raw)
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, ValueError) as e:
             logger.error(f"Invalid JSON in settings file: {settings_path}: {e}")
             return False
+
         if not isinstance(loaded, dict):
             logger.error(f"Failed to update settings file {settings_path}: root value is not a JSON object")
             return False
+
         config = loaded
 
     mcp = config.get("mcp", {})
     if not isinstance(mcp, dict):
         logger.error(f"Failed to update settings file {settings_path}: 'mcp' is not an object")
         return False
+
     servers = mcp.get("servers", {})
     if not isinstance(servers, dict):
         logger.error(f"Failed to update settings file {settings_path}: 'mcp.servers' is not an object")
@@ -1043,23 +1218,70 @@ def _install_opencode_mcp_config(settings_path: Path, darnit_entry: dict[str, An
 
     if ("darnit" in servers or "darnit" in mcp) and not force:
         response = input(f"'darnit' entry already exists in {settings_path}. Overwrite? [y/N]: ").strip().lower()
+
         if response not in {"y", "yes"}:
             logger.info("Install cancelled.")
             return False
 
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    if settings_path.exists():
-        shutil.copy2(settings_path, settings_path.with_suffix(settings_path.suffix + ".bak"))
-
-    mcp_section = config.setdefault("mcp", {})
-    mcp_section.pop("darnit", None)
-    mcp_section.setdefault("servers", {})["darnit"] = {
+    darnit_config = {
         "type": "local",
         "command": [darnit_entry["command"], *darnit_entry["args"]],
     }
 
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if settings_path.exists():
+        shutil.copy2(
+            settings_path,
+            settings_path.with_suffix(settings_path.suffix + ".bak"),
+        )
+
     try:
-        settings_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        if settings_path.suffix == ".jsonc":
+            root_start = _jsonc_skip_trivia(raw, 0)
+
+            mcp_member = _jsonc_find_object_member(raw, root_start, "mcp")
+
+            if mcp_member is None:
+                updated = _jsonc_set_object_member(
+                    raw,
+                    root_start,
+                    "mcp",
+                    {"servers": {"darnit": darnit_config}},
+                )
+            else:
+                mcp_start = mcp_member[1]
+                servers_member = _jsonc_find_object_member(raw, mcp_start, "servers")
+
+                if servers_member is None:
+                    updated = _jsonc_set_object_member(
+                        raw,
+                        mcp_start,
+                        "servers",
+                        {"darnit": darnit_config},
+                    )
+                else:
+                    updated = _jsonc_set_object_member(
+                        raw,
+                        servers_member[1],
+                        "darnit",
+                        darnit_config,
+                    )
+
+            # Validate before writing the modified JSONC.
+            _loads_jsonc(updated)
+            settings_path.write_text(updated, encoding="utf-8")
+
+        else:
+            mcp_section = config.setdefault("mcp", {})
+            mcp_section.pop("darnit", None)
+            mcp_section.setdefault("servers", {})["darnit"] = darnit_config
+
+            settings_path.write_text(
+                json.dumps(config, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
     except Exception as e:
         logger.error(f"Failed to write settings file: {e}")
         return False
@@ -1415,6 +1637,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     return 1 if failed else 0
 
+
 def cmd_harness(args: argparse.Namespace) -> int:
     """Run the harness: end-to-end audit with in-band LLM dispatch.
 
@@ -1449,8 +1672,7 @@ def cmd_harness(args: argparse.Namespace) -> int:
     if interactive:
         if not sys.stdin.isatty():
             _emit_exit_summary(
-                "setup_error, interactive channel unavailable "
-                "(stdin is not a TTY)",
+                "setup_error, interactive channel unavailable (stdin is not a TTY)",
                 HarnessExitCode.SETUP_ERROR,
             )
             return int(HarnessExitCode.SETUP_ERROR)
@@ -1565,8 +1787,7 @@ def cmd_harness(args: argparse.Namespace) -> int:
     answered_count = len(report.answered_feedback)
     pending_count = len(report.pending_feedback)
     _emit_exit_summary(
-        f"complete, {s.pass_} PASS, {s.fail} FAIL, {s.warn} WARN, "
-        f"{pending_count} pending, {answered_count} answered",
+        f"complete, {s.pass_} PASS, {s.fail} FAIL, {s.warn} WARN, {pending_count} pending, {answered_count} answered",
         HarnessExitCode(report.exit_class),
     )
     return report.exit_class
@@ -1701,10 +1922,7 @@ def _redact_operator_settings(data: dict) -> dict:
         for name, server in (data.get("mcp_servers") or {}).items()
     }
     redacted["stores"] = {
-        kind: {
-            k: (env_name(v) if _SECRET_KEY.search(k) and k != "backend" else v)
-            for k, v in (block or {}).items()
-        }
+        kind: {k: (env_name(v) if _SECRET_KEY.search(k) and k != "backend" else v) for k, v in (block or {}).items()}
         for kind, block in (data.get("stores") or {}).items()
         if block
     }
@@ -1786,9 +2004,7 @@ def cmd_config_migrate(args: argparse.Namespace) -> int:
     lines = [f"Claims in {result.project_file}:"]
     lines.extend(f"  written: {cid}" for cid in result.written)
     lines.extend(f"  already present: {cid}" for cid in result.unchanged)
-    lines.extend(
-        f"  kept existing claim for {cid} (re-run with --force to replace it)" for cid in result.skipped
-    )
+    lines.extend(f"  kept existing claim for {cid} (re-run with --force to replace it)" for cid in result.skipped)
     if not (result.written or result.unchanged or result.skipped):
         lines.append("  none")
     if result.not_migrated:
@@ -1830,8 +2046,7 @@ def _add_operator_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--strict-operator-config",
         action="store_true",
-        help="Refuse an operator configuration file that fails the permission check "
-             "(always on in recognized CI)",
+        help="Refuse an operator configuration file that fails the permission check (always on in recognized CI)",
     )
 
 
@@ -1840,7 +2055,7 @@ def _add_target_arg(parser: argparse.ArgumentParser) -> None:
         "--repo",
         metavar="HOST/NS/NAME",
         help="Identity of the repository being audited (e.g. github.com/org/project). "
-             "Trust is decided from this identity; the checkout's own remotes are never trusted.",
+        "Trust is decided from this identity; the checkout's own remotes are never trusted.",
     )
 
 
@@ -1854,7 +2069,8 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
-        "-V", "--version",
+        "-V",
+        "--version",
         action="version",
         # PyPI distribution name is `darnit-core` (the CLI command stays `darnit`).
         # Fall back to "dev" when running from a non-installed source checkout
@@ -1863,12 +2079,14 @@ def create_parser() -> argparse.ArgumentParser:
         version=f"%(prog)s {_resolve_version()}",
     )
     parser.add_argument(
-        "-v", "--verbose",
+        "-v",
+        "--verbose",
         action="store_true",
         help="Enable verbose output",
     )
     parser.add_argument(
-        "-q", "--quiet",
+        "-q",
+        "--quiet",
         action="store_true",
         help="Suppress non-essential output",
     )
@@ -1880,11 +2098,11 @@ def create_parser() -> argparse.ArgumentParser:
         "serve",
         help="Start MCP server (recommended)",
         description="Start darnit as an MCP server. This is the recommended way to use darnit "
-                    "as it enables full LLM consultation capabilities for intelligent analysis.\n\n"
-                    "Usage:\n"
-                    "  darnit serve config.toml      # Use TOML config file\n"
-                    "  darnit serve --framework NAME # Use named framework\n"
-                    "  darnit serve                  # OpenSSF Baseline, if installed",
+        "as it enables full LLM consultation capabilities for intelligent analysis.\n\n"
+        "Usage:\n"
+        "  darnit serve config.toml      # Use TOML config file\n"
+        "  darnit serve --framework NAME # Use named framework\n"
+        "  darnit serve                  # OpenSSF Baseline, if installed",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     serve_parser.add_argument(
@@ -1893,7 +2111,8 @@ def create_parser() -> argparse.ArgumentParser:
         help="Path to TOML config file (e.g., my-framework.toml)",
     )
     serve_parser.add_argument(
-        "-f", "--framework",
+        "-f",
+        "--framework",
         help="Framework to use (default: openssf-baseline if installed, else the only installed framework). Ignored if config file is provided.",
     )
     _add_operator_config_args(serve_parser)
@@ -1904,8 +2123,8 @@ def create_parser() -> argparse.ArgumentParser:
         "audit",
         help="[Debug] Run audit without LLM",
         description="Run compliance audit in terminal mode. NOTE: This runs without LLM "
-                    "consultation - checks requiring analysis will return WARN/inconclusive. "
-                    "For full capabilities, use 'darnit serve' with an MCP client.",
+        "consultation - checks requiring analysis will return WARN/inconclusive. "
+        "For full capabilities, use 'darnit serve' with an MCP client.",
     )
     audit_parser.add_argument(
         "repo_path",
@@ -1914,15 +2133,17 @@ def create_parser() -> argparse.ArgumentParser:
         help="Path to repository (default: current directory)",
     )
     audit_parser.add_argument(
-        "-f", "--framework",
+        "-f",
+        "--framework",
         help="Framework to use (name or path to .toml file)",
     )
     audit_parser.add_argument(
-        "-t", "--tags",
+        "-t",
+        "--tags",
         action="append",
         default=[],
         help="Filter controls by attributes (e.g., level=1, domain=VM, security). "
-             "Multiple filters use AND logic. Bare values match tags list.",
+        "Multiple filters use AND logic. Bare values match tags list.",
     )
     audit_parser.add_argument(
         "--include",
@@ -1933,7 +2154,8 @@ def create_parser() -> argparse.ArgumentParser:
         help="Exclude these control IDs (comma-separated)",
     )
     audit_parser.add_argument(
-        "-o", "--output",
+        "-o",
+        "--output",
         choices=["text", "json"],
         default="text",
         help="Output format (default: text)",
@@ -1947,10 +2169,11 @@ def create_parser() -> argparse.ArgumentParser:
         "--show-all",
         action="store_true",
         help="List every check in text output: show all passed checks (no truncation) "
-             "and include N/A checks. Useful for documenting full OSPS Baseline conformance.",
+        "and include N/A checks. Useful for documenting full OSPS Baseline conformance.",
     )
     audit_parser.add_argument(
-        "--profile", "-p",
+        "--profile",
+        "-p",
         dest="profile",
         default=None,
         help="Audit profile name to filter controls (e.g., 'level1_quick' or 'openssf-baseline:level1_quick')",
@@ -1972,15 +2195,17 @@ def create_parser() -> argparse.ArgumentParser:
         help="Path to repository",
     )
     plan_parser.add_argument(
-        "-f", "--framework",
+        "-f",
+        "--framework",
         help="Framework to use",
     )
     plan_parser.add_argument(
-        "-t", "--tags",
+        "-t",
+        "--tags",
         action="append",
         default=[],
         help="Filter controls by attributes (e.g., level=1, domain=VM, security). "
-             "Multiple filters use AND logic. Bare values match tags list.",
+        "Multiple filters use AND logic. Bare values match tags list.",
     )
     plan_parser.add_argument(
         "--include",
@@ -1991,7 +2216,8 @@ def create_parser() -> argparse.ArgumentParser:
         help="Exclude these control IDs (comma-separated)",
     )
     plan_parser.add_argument(
-        "--profile", "-p",
+        "--profile",
+        "-p",
         dest="profile",
         default=None,
         help="Audit profile name to filter controls",
@@ -2020,9 +2246,7 @@ def create_parser() -> argparse.ArgumentParser:
     validate_parser.set_defaults(func=cmd_validate)
 
     # init command
-    init_parser = subparsers.add_parser(
-        "init", help="Explain where project claims and operator configuration live"
-    )
+    init_parser = subparsers.add_parser("init", help="Explain where project claims and operator configuration live")
     init_parser.add_argument(
         "repo_path",
         nargs="?",
@@ -2030,7 +2254,8 @@ def create_parser() -> argparse.ArgumentParser:
         help="Path to repository",
     )
     init_parser.add_argument(
-        "-f", "--framework",
+        "-f",
+        "--framework",
         help="Framework to suggest (default: auto-detect)",
     )
     init_parser.set_defaults(func=cmd_init)
@@ -2044,9 +2269,9 @@ def create_parser() -> argparse.ArgumentParser:
         "run",
         help="Run full agentic workflow (LLM-powered)",
         description="Run the full autonomous compliance pipeline. "
-                    "Loads project context, runs all checks, collects context, "
-                    "and remediates failures (previewed unless --apply is given). "
-                    "Requires an LLM API key.",
+        "Loads project context, runs all checks, collects context, "
+        "and remediates failures (previewed unless --apply is given). "
+        "Requires an LLM API key.",
     )
     run_parser.add_argument(
         "repo_path",
@@ -2055,7 +2280,8 @@ def create_parser() -> argparse.ArgumentParser:
         help="Path to repository (default: current directory)",
     )
     run_parser.add_argument(
-        "-f", "--framework",
+        "-f",
+        "--framework",
         help="Framework name to use (e.g., openssf-baseline)",
     )
     run_parser.add_argument(
@@ -2064,14 +2290,14 @@ def create_parser() -> argparse.ArgumentParser:
         choices=["interactive", "noninteractive", "auto"],
         default="auto",
         help="Human feedback mode: interactive (prompts in terminal), "
-             "noninteractive (collects questions for later), "
-             "auto (interactive if terminal, noninteractive in CI)",
+        "noninteractive (collects questions for later), "
+        "auto (interactive if terminal, noninteractive in CI)",
     )
     run_parser.add_argument(
         "--apply",
         action="store_true",
         help="Write the remediation changes (files and platform settings). "
-             "Without it, remediation is only previewed and nothing is written.",
+        "Without it, remediation is only previewed and nothing is written.",
     )
     _add_operator_config_args(run_parser)
     _add_target_arg(run_parser)
@@ -2235,13 +2461,13 @@ def create_parser() -> argparse.ArgumentParser:
         "--project",
         action="store_true",
         help="Install skills into .claude/skills/ and MCP config into .mcp.json (per-project) instead of "
-             "user-scope paths. Not recommended: the repository then controls how darnit is launched.",
+        "user-scope paths. Not recommended: the repository then controls how darnit is launched.",
     )
     install_parser.add_argument(
         "--from-source",
         action="store_true",
         help="Register the darnit executable of this installation (a source checkout or any other "
-             "non-PyPI install) instead of `uvx --from darnit-mcp`.",
+        "non-PyPI install) instead of `uvx --from darnit-mcp`.",
     )
     install_parser.set_defaults(func=cmd_install)
 

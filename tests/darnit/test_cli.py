@@ -7,6 +7,7 @@ import tomllib
 import pytest
 
 from darnit.cli import (
+    _loads_jsonc,
     create_parser,
     format_result_text,
     format_results_json,
@@ -266,10 +267,70 @@ def test_install_opencode_jsonc_with_comments_and_trailing_commas(tmp_path, monk
     assert exit_code == 0
     assert jsonc_path.with_suffix(".jsonc.bak").is_file()
     assert not (opencode_dir / "opencode.json").exists()
-    data = json.loads(jsonc_path.read_text(encoding="utf-8"))
+    data = _loads_jsonc(jsonc_path.read_text(encoding="utf-8"))
     assert data["$schema"] == "https://opencode.ai/config.json"
     assert data["model"] == "anthropic/claude-sonnet-5"
     assert data["mcp"]["servers"]["darnit"]["type"] == "local"
+
+
+def test_install_opencode_jsonc_preserves_disabled_server_comments(tmp_path, monkeypatch):
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+    opencode_dir = tmp_path / ".config" / "opencode"
+    opencode_dir.mkdir(parents=True)
+    jsonc_path = opencode_dir / "opencode.jsonc"
+
+    original = (
+        "{\n"
+        '  "mcp": {\n'
+        '    "servers": {\n'
+        "      // Keep staging disabled until release.\n"
+        '      // "staging": {"type":"remote","url":"https://staging.example/mcp"},\n'
+        '      "local-docs": {"type":"local","command":["docs-server"]}\n'
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    jsonc_path.write_text(original, encoding="utf-8")
+
+    exit_code = main(["install", "--client", "opencode", "--mcp-only"])
+
+    assert exit_code == 0
+
+    updated = jsonc_path.read_text(encoding="utf-8")
+    assert "// Keep staging disabled until release." in updated
+    assert '// "staging": {"type":"remote","url":"https://staging.example/mcp"},' in updated
+
+    data = _loads_jsonc(updated)
+
+    assert data["mcp"]["servers"]["local-docs"] == {
+        "type": "local",
+        "command": ["docs-server"],
+    }
+    assert data["mcp"]["servers"]["darnit"]["type"] == "local"
+
+
+def test_install_opencode_jsonc_preserves_trailing_comment(tmp_path, monkeypatch):
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+    opencode_dir = tmp_path / ".config" / "opencode"
+    opencode_dir.mkdir(parents=True)
+    jsonc_path = opencode_dir / "opencode.jsonc"
+
+    original = (
+        '{\n  "mcp": {\n    "servers": {\n      "local-docs": {"type": "local"}, // Keep this entry\n    }\n  }\n}\n'
+    )
+    jsonc_path.write_text(original, encoding="utf-8")
+
+    exit_code = main(["install", "--client", "opencode", "--mcp-only"])
+
+    assert exit_code == 0
+
+    updated = jsonc_path.read_text(encoding="utf-8")
+    assert '"local-docs": {"type": "local"}, // Keep this entry' in updated
+    assert _loads_jsonc(updated)["mcp"]["servers"]["darnit"]["type"] == "local"
 
 
 @pytest.mark.parametrize(("client", "filename"), [("claude-code", ".claude.json"), ("cursor", ".cursor/mcp.json")])
@@ -526,7 +587,9 @@ def test_audit_profile_narrows_the_controls_that_run(tmp_path, monkeypatch):
 
 
 def test_audit_profile_with_a_tag_that_leaves_nothing_fails(tmp_path, caplog):
-    code = main(["audit", "-f", "openssf-baseline", "--profile", "level1_quick", "-t", "level=3", "--no-fail", str(tmp_path)])
+    code = main(
+        ["audit", "-f", "openssf-baseline", "--profile", "level1_quick", "-t", "level=3", "--no-fail", str(tmp_path)]
+    )
 
     assert code == 1
     assert any("leave no controls" in record.message for record in caplog.records)
@@ -1053,7 +1116,13 @@ class TestFormatting:
                     "level": 1,
                     "error_class": "not_found",
                 },
-                {"id": "PENDING-01", "status": "PENDING", "pending": {"kind": "llm_judgment"}, "details": "", "level": 1},
+                {
+                    "id": "PENDING-01",
+                    "status": "PENDING",
+                    "pending": {"kind": "llm_judgment"},
+                    "details": "",
+                    "level": 1,
+                },
             ],
             "openssf-baseline",
         )
@@ -1341,6 +1410,7 @@ files = ["nonexistent.txt"]
         exit_code = main(["audit", "-f", str(framework_file), "-o", "json", "--no-fail", str(repo)])
     assert exit_code == 1
     assert "Invalid control level 4" in caplog.text
+
 
 @pytest.mark.unit
 @pytest.mark.parametrize("command", ["audit", "plan"])
